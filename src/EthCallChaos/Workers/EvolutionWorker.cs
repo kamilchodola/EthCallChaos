@@ -1,0 +1,272 @@
+using EthCallChaos.Chaos;
+using EthCallChaos.Chaos.Seeds;
+using EthCallChaos.Database;
+using EthCallChaos.Models;
+using EthCallChaos.Rpc;
+
+namespace EthCallChaos.Workers;
+
+public sealed class EvolutionWorker : BackgroundService
+{
+    private readonly ILogger<EvolutionWorker> _logger;
+    private readonly EthCallClient _ethCallClient;
+    private readonly RpcThrottler _throttler;
+    private readonly NodeHealthMonitor _healthMonitor;
+    private readonly DbWriter _dbWriter;
+    private readonly DbReader _dbReader;
+    private readonly GeneticAlgorithm _ga;
+    private readonly SeedGenerator _seedGenerator;
+    private readonly FitnessEvaluator _fitnessEvaluator;
+    private readonly IConfiguration _configuration;
+    private readonly Random _rng = new();
+
+    public EvolutionWorker(
+        ILogger<EvolutionWorker> logger,
+        EthCallClient ethCallClient,
+        RpcThrottler throttler,
+        NodeHealthMonitor healthMonitor,
+        DbWriter dbWriter,
+        DbReader dbReader,
+        GeneticAlgorithm ga,
+        SeedGenerator seedGenerator,
+        FitnessEvaluator fitnessEvaluator,
+        IConfiguration configuration)
+    {
+        _logger = logger;
+        _ethCallClient = ethCallClient;
+        _throttler = throttler;
+        _healthMonitor = healthMonitor;
+        _dbWriter = dbWriter;
+        _dbReader = dbReader;
+        _ga = ga;
+        _seedGenerator = seedGenerator;
+        _fitnessEvaluator = fitnessEvaluator;
+        _configuration = configuration;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        _logger.LogInformation("EvolutionWorker starting");
+
+        // Wait briefly for the application and health monitor to initialize
+        await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+
+        var populationSize = _configuration.GetValue("Evolution:PopulationSize", 200);
+        var maxParallelism = _configuration.GetValue("Evolution:MaxParallelism", 8);
+
+        // --- Restart recovery ---
+        int generationNumber = 0;
+        List<TestCase> population;
+
+        var currentGenStr = _dbWriter.GetMetadata("current_generation");
+        if (currentGenStr is not null && int.TryParse(currentGenStr, out var lastGen) && lastGen > 0)
+        {
+            _logger.LogInformation("Restart recovery: found current_generation = {Gen}", lastGen);
+
+            var recovered = _dbReader.GetPopulationForGeneration(lastGen);
+            if (recovered is { Count: > 0 })
+            {
+                population = recovered.ToList();
+                generationNumber = lastGen;
+                _logger.LogInformation(
+                    "Recovered {Count} test cases from generation {Gen}",
+                    population.Count, lastGen);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "Generation {Gen} had no test cases in DB, generating seed population", lastGen);
+                population = _seedGenerator.GenerateInitialPopulation(populationSize);
+            }
+        }
+        else
+        {
+            _logger.LogInformation("No previous generation found, generating seed population of {Size}", populationSize);
+            population = _seedGenerator.GenerateInitialPopulation(populationSize);
+        }
+
+        // --- Main evolution loop ---
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                generationNumber++;
+
+                // 1. Create generation record
+                var generation = new Generation
+                {
+                    GenerationNumber = generationNumber,
+                    PopulationSize = population.Count,
+                    Status = "running",
+                    StartedAt = DateTime.UtcNow
+                };
+                generation.Id = _dbWriter.InsertGeneration(generation);
+
+                // 2. Assign generation ID and insert test cases
+                foreach (var tc in population)
+                    tc.GenerationId = generation.Id;
+
+                _dbWriter.InsertTestCases(population);
+
+                // 3. Evaluate fitness in parallel
+                _logger.LogInformation("Gen {Gen}: starting fitness evaluation of {Count} cases", generationNumber, population.Count);
+                await Parallel.ForEachAsync(
+                    population,
+                    new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = maxParallelism,
+                        CancellationToken = stoppingToken
+                    },
+                    async (testCase, ct) =>
+                    {
+                        try
+                        {
+                            using var callCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            callCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+                            var result = await _throttler.ExecuteAsync(
+                                innerCt => _ethCallClient.ExecuteAsync(
+                                    testCase.GetEffectiveToAddress(),
+                                    testCase.GetFullCalldata(),
+                                    $"0x{testCase.GasLimit:x}",
+                                    testCase.Value,
+                                    testCase.FromAddress,
+                                    testCase.BlockNumber,
+                                    innerCt),
+                                callCts.Token);
+
+                            var execResult = new ExecutionResult
+                            {
+                                TestCaseId = testCase.Id,
+                                ResponseTimeMs = result.ResponseTimeMs,
+                                IsError = result.IsError,
+                                ErrorMessage = result.ErrorMessage,
+                                ResponseSizeBytes = result.ResponseSizeBytes,
+                                ExecutedAt = DateTime.UtcNow
+                            };
+                            _dbWriter.InsertExecutionResult(execResult);
+
+                            var isTimeout = result.ErrorMessage?.StartsWith("Timeout") == true;
+                            var fitness = _fitnessEvaluator.Evaluate(
+                                result.ResponseTimeMs, result.IsError, result.ErrorMessage, isTimeout);
+
+                            testCase.Fitness = fitness;
+                            _dbWriter.UpdateTestCaseFitness(testCase.Id, fitness);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex,
+                                "Failed to evaluate test case {Id} in generation {Gen}",
+                                testCase.Id, generationNumber);
+                            testCase.Fitness = 0;
+                        }
+                    });
+
+                _logger.LogInformation("Gen {Gen}: fitness evaluation complete", generationNumber);
+
+                // 4. Back-pressure: wait if node is under pressure
+                if (_healthMonitor.IsUnderPressure)
+                {
+                    _logger.LogWarning("Node under pressure, pausing for 10 seconds");
+                    await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
+                }
+
+                // 5. Compute generation stats
+                var responseTimes = population
+                    .Where(tc => tc.Fitness > 0)
+                    .Select(tc => tc.Fitness)
+                    .OrderByDescending(f => f)
+                    .ToList();
+
+                if (responseTimes.Count > 0)
+                {
+                    generation.BestResponseTimeMs = responseTimes[0];
+                    generation.AvgResponseTimeMs = responseTimes.Average();
+                    var p99Index = (int)Math.Ceiling(responseTimes.Count * 0.01) - 1;
+                    generation.P99ResponseTimeMs = responseTimes[Math.Max(0, p99Index)];
+                }
+
+                generation.Status = "completed";
+                generation.CompletedAt = DateTime.UtcNow;
+                _dbWriter.UpdateGeneration(generation);
+
+                // 6. Update metadata
+                _dbWriter.UpsertMetadata("current_generation", generationNumber.ToString());
+                _dbWriter.UpsertMetadata("total_generations", generationNumber.ToString());
+
+                var totalTestCasesStr = _dbWriter.GetMetadata("total_test_cases");
+                var totalTestCases = long.TryParse(totalTestCasesStr, out var prev) ? prev : 0;
+                _dbWriter.UpsertMetadata("total_test_cases", (totalTestCases + population.Count).ToString());
+
+                var allTimeBest = _dbReader.GetAllTimeBestFitness();
+                _dbWriter.UpsertMetadata("best_fitness_ever", allTimeBest.ToString("F2"));
+
+                // 7. Log generation summary
+                _logger.LogInformation(
+                    "Generation {Gen} completed: size={Size}, best={Best:F1}, avg={Avg:F1}, p99={P99:F1}",
+                    generationNumber,
+                    population.Count,
+                    generation.BestResponseTimeMs ?? 0,
+                    generation.AvgResponseTimeMs ?? 0,
+                    generation.P99ResponseTimeMs ?? 0);
+
+                // 8. Queue candidates for validation (after warm-up period)
+                if (generationNumber >= 20)
+                    await QueueValidationCandidatesAsync(population, allTimeBest, stoppingToken);
+
+                // 9. Evolve next generation
+                population = _ga.Evolve(
+                    population,
+                    generationNumber + 1,
+                    () => _seedGenerator.GenerateInitialPopulation(populationSize),
+                    _rng);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error in generation {Gen}, retrying in 5 seconds", generationNumber);
+                await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+            }
+        }
+
+        _logger.LogInformation("EvolutionWorker stopped");
+    }
+
+    private async Task QueueValidationCandidatesAsync(
+        List<TestCase> population, double allTimeBest, CancellationToken ct)
+    {
+        var writer = ValidationQueue.Channel.Writer;
+
+        // Top 1% of all-time fitness
+        var topAllTime = _dbReader.GetTopFitness(Math.Max(1, population.Count / 100));
+        foreach (var tc in topAllTime)
+        {
+            await writer.WriteAsync(tc, ct);
+        }
+
+        // Best in generation if response time > 200ms
+        var bestInGen = population.OrderByDescending(tc => tc.Fitness).FirstOrDefault();
+        if (bestInGen is not null && bestInGen.Fitness > 200)
+        {
+            await writer.WriteAsync(bestInGen, ct);
+        }
+
+        // Any test case that beats the leaderboard #1
+        var leaderboard = _dbReader.GetLeaderboard(1);
+        if (leaderboard.Count > 0)
+        {
+            var leaderboardBest = leaderboard[0].MeanMs;
+            foreach (var tc in population.Where(tc => tc.Fitness > leaderboardBest))
+            {
+                await writer.WriteAsync(tc, ct);
+            }
+        }
+    }
+}
