@@ -131,8 +131,11 @@ public sealed class ValidationWorker : BackgroundService
             var trimmed = sorted.Where(x => x >= lowerBound && x <= upperBound).ToList();
             var trimmedMean = trimmed.Count > 0 ? Stats.Mean(trimmed) : mean;
 
-            // 8. Determine if confirmed slow
-            var isConfirmedSlow = cv < 0.3 && errorRate < 0.5 && trimmedMean > 200;
+            // 8. Determine if confirmed slow. Thresholds are configurable so CI
+            // runs against a fast local node can rank sub-millisecond cases.
+            var minMeanMs = _configuration.GetValue("Validation:MinMeanThresholdMs", 200.0);
+            var maxCv = _configuration.GetValue("Validation:MaxCoefficientOfVariation", 0.3);
+            var isConfirmedSlow = cv < maxCv && errorRate < 0.5 && trimmedMean > minMeanMs;
 
             // 9. Insert validation result
             var validationResult = new ValidationResult
