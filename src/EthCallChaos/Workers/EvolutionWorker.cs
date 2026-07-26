@@ -53,6 +53,10 @@ public sealed class EvolutionWorker : BackgroundService
 
         var populationSize = _configuration.GetValue("Evolution:PopulationSize", 200);
         var maxParallelism = _configuration.GetValue("Evolution:MaxParallelism", 8);
+        // Re-verification of potentially-slow candidates (see ReverifyFitnessAsync).
+        var reverifyThresholdMs = _configuration.GetValue("Evolution:ReverifyThresholdMs", 5.0);
+        var reverifySamples = _configuration.GetValue("Evolution:ReverifySamples", 5);
+        var reverifyCvThreshold = _configuration.GetValue("Evolution:ReverifyCvThreshold", 0.35);
 
         // --- Restart recovery ---
         int generationNumber = 0;
@@ -147,8 +151,22 @@ public sealed class EvolutionWorker : BackgroundService
                             _dbWriter.InsertExecutionResult(execResult);
 
                             var isTimeout = result.ErrorMessage?.StartsWith("Timeout") == true;
-                            var fitness = _fitnessEvaluator.Evaluate(
-                                result.ResponseTimeMs, result.IsError, result.ErrorMessage, isTimeout);
+
+                            double fitness;
+                            // A single slow/timeout reading is often transient (cold state, GC,
+                            // JIT warmup). Re-verify any "potentially slow" candidate warm across
+                            // several samples so the GA evolves toward CONSISTENTLY heavy calls,
+                            // not one-off spikes. Light calls skip this (cheap path unchanged).
+                            if (result.ResponseTimeMs >= reverifyThresholdMs || isTimeout)
+                            {
+                                fitness = await ReverifyFitnessAsync(testCase, reverifySamples,
+                                    reverifyCvThreshold, ct);
+                            }
+                            else
+                            {
+                                fitness = _fitnessEvaluator.Evaluate(
+                                    result.ResponseTimeMs, result.IsError, result.ErrorMessage, isTimeout);
+                            }
 
                             testCase.Fitness = fitness;
                             _dbWriter.UpdateTestCaseFitness(testCase.Id, fitness);
@@ -237,6 +255,66 @@ public sealed class EvolutionWorker : BackgroundService
         }
 
         _logger.LogInformation("EvolutionWorker stopped");
+    }
+
+    /// <summary>
+    /// Re-measure a candidate that looked slow on its first execution: one warm
+    /// call (discarded) to eliminate cold-state/JIT effects, then N measured
+    /// calls. Returns a fitness that rewards consistent slowness and demotes
+    /// one-off spikes (see FitnessEvaluator.EvaluateRobust).
+    /// </summary>
+    private async Task<double> ReverifyFitnessAsync(
+        TestCase testCase, int samples, double cvThreshold, CancellationToken ct)
+    {
+        string to = testCase.GetEffectiveToAddress();
+        string data = testCase.GetFullCalldata();
+        string gas = $"0x{testCase.GasLimit:x}";
+
+        async Task<(double ms, bool err, bool timeout)> OneAsync()
+        {
+            using var callCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            callCts.CancelAfter(TimeSpan.FromSeconds(5));
+            var r = await _throttler.ExecuteAsync(
+                innerCt => _ethCallClient.ExecuteAsync(to, data, gas, testCase.Value,
+                    testCase.FromAddress, testCase.BlockNumber, innerCt),
+                callCts.Token);
+            return (r.ResponseTimeMs, r.IsError, r.ErrorMessage?.StartsWith("Timeout") == true);
+        }
+
+        try
+        {
+            await OneAsync(); // warm-up, discarded (kills cold-state / JIT one-offs)
+
+            var times = new List<double>(samples);
+            int timeouts = 0, errors = 0;
+            for (int i = 0; i < samples; i++)
+            {
+                (double ms, bool err, bool timeout) = await OneAsync();
+                if (timeout) timeouts++;
+                else if (err) errors++;
+                else times.Add(ms);
+            }
+
+            double timeoutRate = (double)timeouts / samples;
+            double errorRate = (double)errors / samples;
+            if (times.Count == 0)
+                return _fitnessEvaluator.EvaluateRobust(0, 0, timeoutRate, errorRate, cvThreshold);
+
+            times.Sort();
+            double median = times[times.Count / 2];
+            double mean = times.Average();
+            double variance = times.Sum(t => (t - mean) * (t - mean)) / times.Count;
+            double cv = mean > 0 ? Math.Sqrt(variance) / mean : 0;
+            return _fitnessEvaluator.EvaluateRobust(median, cv, timeoutRate, errorRate, cvThreshold);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return 0;
+        }
     }
 
     private async Task QueueValidationCandidatesAsync(

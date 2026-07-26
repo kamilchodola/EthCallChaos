@@ -10,7 +10,9 @@ namespace EthCallChaos.Chaos.Mutators;
 /// </summary>
 public sealed class MulticallMutator : IMutator
 {
-    private const int MaxSubCalls = 20;
+    // Deep aggregations are the confirmed heavy class, so allow (and bias toward)
+    // larger fan-out than before.
+    private const int MaxSubCalls = 50;
 
     public string Name => "MulticallMutator";
 
@@ -49,8 +51,8 @@ public sealed class MulticallMutator : IMutator
             });
         }
 
-        // Add 1-5 random seed calls
-        var extraCount = rng.Next(1, 6);
+        // Add 3-12 random seed calls (heavier aggregations up front)
+        var extraCount = rng.Next(3, 13);
         for (var i = 0; i < extraCount; i++)
         {
             subcalls.Add(GenerateRandomSeedSubCall(rng));
@@ -87,21 +89,25 @@ public sealed class MulticallMutator : IMutator
             return;
         }
 
-        var strategy = rng.Next(3);
+        // Bias toward growing the aggregation (heavier), not shrinking it:
+        // 0-2 add, 3 duplicate, 4 remove.
+        var strategy = rng.Next(5);
         switch (strategy)
         {
-            case 0: // Add sub-calls
-                var addCount = rng.Next(1, 4);
+            case 0: // Add sub-calls (grow harder)
+            case 1:
+            case 2:
+                var addCount = rng.Next(2, 7);
                 for (var i = 0; i < addCount && subcalls.Count < MaxSubCalls; i++)
                     subcalls.Add(GenerateRandomSeedSubCall(rng));
                 break;
 
-            case 1: // Remove a random sub-call
+            case 4: // Remove a random sub-call
                 if (subcalls.Count > 1)
                     subcalls.RemoveAt(rng.Next(subcalls.Count));
                 break;
 
-            case 2: // Duplicate a random sub-call
+            case 3: // Duplicate a random sub-call
                 if (subcalls.Count < MaxSubCalls)
                 {
                     var idx = rng.Next(subcalls.Count);
