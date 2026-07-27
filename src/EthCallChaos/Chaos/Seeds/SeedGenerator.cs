@@ -6,7 +6,9 @@ namespace EthCallChaos.Chaos.Seeds;
 
 public sealed class SeedGenerator
 {
-    private static readonly long[] GasLimits = [30_000_000, 100_000_000, 500_000_000];
+    // Seeds span a light-to-heavy budget; the top value tracks the executable cap so seeds never
+    // exceed what a client will actually run (TestCase.GasLimit clamps regardless).
+    private static long[] GasLimits => [1_000_000, TestCase.MaxGasLimit / 2, TestCase.MaxGasLimit];
 
     private readonly DbReader? _dbReader;
 

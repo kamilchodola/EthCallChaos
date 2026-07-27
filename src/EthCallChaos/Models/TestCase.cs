@@ -2,11 +2,34 @@ namespace EthCallChaos.Models;
 
 public sealed class TestCase
 {
+    /// <summary>
+    /// Upper bound applied to every <see cref="GasLimit"/> assignment. Defaults to the standard
+    /// geth/reth <c>rpc.gascap</c> (50M) so evolved cases stay executable — and comparable — across
+    /// clients rather than exploiting one node's permissive cap. Set once at startup from
+    /// <c>Rpc:MaxGasLimit</c>.
+    /// </summary>
+    /// <remarks>
+    /// A call requesting far more gas than a client's cap is silently clamped by that client, so a
+    /// 500M-gas multicall runs the full aggregation on a permissive node but out-of-gas-reverts a
+    /// deep sub-call on a capped one — making cross-client timings meaningless. Bounding gas here
+    /// keeps the corpus representative and clamps any over-provisioned case already stored in a
+    /// loaded corpus DB.
+    /// </remarks>
+    public static long MaxGasLimit { get; set; } = 50_000_000;
+
+    private long _gasLimit = 30_000_000;
+
     public long Id { get; set; }
     public int GenerationId { get; set; }
     public string ToAddress { get; set; } = "";
     public string Calldata { get; set; } = "0x";
-    public long GasLimit { get; set; } = 30_000_000;
+
+    /// <summary>Gas cap for the call, clamped to <c>[0, <see cref="MaxGasLimit"/>]</c> on assignment.</summary>
+    public long GasLimit
+    {
+        get => _gasLimit;
+        set => _gasLimit = value < 0 ? 0 : value > MaxGasLimit ? MaxGasLimit : value;
+    }
     public string Value { get; set; } = "0x0";
     public string BlockNumber { get; set; } = "latest";
     public string FromAddress { get; set; } = "0x0000000000000000000000000000000000000000";

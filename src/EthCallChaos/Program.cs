@@ -5,6 +5,7 @@ using EthCallChaos.Chaos.Mutators;
 using EthCallChaos.Chaos.Searcher;
 using EthCallChaos.Chaos.Seeds;
 using EthCallChaos.Database;
+using EthCallChaos.Models;
 using EthCallChaos.Rpc;
 using EthCallChaos.Workers;
 using Serilog;
@@ -31,6 +32,10 @@ try
 
     var nodeUrl = builder.Configuration["Rpc:NodeUrl"] ?? "http://38.154.254.162:8545";
     var timeoutSeconds = builder.Configuration.GetValue("Rpc:TimeoutSeconds", 30);
+
+    // Bound every test case's gas to the target's eth_call cap (default = standard geth/reth
+    // rpc.gascap) so evolved calls stay executable and comparable across clients.
+    TestCase.MaxGasLimit = builder.Configuration.GetValue("Rpc:MaxGasLimit", 50_000_000L);
 
     builder.Services.AddHttpClient<EthCallClient>(client =>
     {
