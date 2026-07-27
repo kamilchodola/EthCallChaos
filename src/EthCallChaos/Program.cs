@@ -121,6 +121,8 @@ try
     builder.Services.AddHostedService<EvolutionWorker>();
     builder.Services.AddHostedService<ValidationWorker>();
     builder.Services.AddHostedService<RetentionWorker>();
+    // No-op unless Generate:Enabled — bounds a headless run (CI corpus production).
+    builder.Services.AddHostedService<GenerateController>();
 
     var app = builder.Build();
 

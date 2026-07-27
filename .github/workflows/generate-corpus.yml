@@ -1,0 +1,157 @@
+name: Generate corpus
+
+# Evolves an eth_call corpus by running EthCallChaos headless ("generate" mode)
+# against a mainnet RPC node for a bounded time, then publishes the resulting
+# SQLite DB as a GitHub Release asset (ethcallchaos.db) that the Nethermind
+# rpc-bench workflow (and anyone else) can seed from.
+#
+# Runs on a self-hosted runner: a long evolution needs a reachable node and
+# hours of wall-clock, neither of which fits a hosted runner. Apply the
+# 'ethcallchaos-generate' label to your runner (or edit runs-on below).
+
+on:
+  workflow_dispatch:
+    inputs:
+      rpc_url:
+        description: JSON-RPC endpoint of the node to evolve against (pin it to a fixed head for a reproducible corpus)
+        required: true
+        type: string
+      duration_minutes:
+        description: Wall-clock evolution budget in minutes (0 = use target_generations instead)
+        required: true
+        default: "1440"
+        type: string
+      target_generations:
+        description: Stop after this many generations (0 = use duration_minutes instead)
+        required: false
+        default: "0"
+        type: string
+      seed_from_release:
+        description: Seed from the latest published corpus release and keep evolving it (vs. starting fresh)
+        required: false
+        default: true
+        type: boolean
+      max_calls_per_second:
+        description: RPC rate cap
+        required: false
+        default: "50"
+        type: string
+      max_parallel:
+        description: RPC concurrency
+        required: false
+        default: "8"
+        type: string
+      min_mean_threshold_ms:
+        description: A case must be at least this slow (mean ms) to enter the leaderboard — lower it to capture a fast node's real slow tail
+        required: false
+        default: "1"
+        type: string
+      release_tag:
+        description: Release tag to publish the corpus under (empty = corpus-<UTC date-time>)
+        required: false
+        default: ""
+        type: string
+      publish:
+        description: Publish the corpus as a GitHub Release asset (off = artifact only)
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  generate:
+    runs-on: [self-hosted, ethcallchaos-generate]
+    # Give the evolution its full budget plus headroom for build/seed/publish.
+    timeout-minutes: ${{ fromJSON(inputs.duration_minutes) + 60 }}
+    env:
+      WORK: ${{ github.workspace }}/corpus-work
+      OUT: ${{ github.workspace }}/corpus-out
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build (Release)
+        run: dotnet build src/EthCallChaos/EthCallChaos.csproj -c Release --nologo
+
+      - name: Prepare working dirs and seed corpus
+        id: prep
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED: ${{ inputs.seed_from_release }}
+        run: |
+          set -euo pipefail
+          rm -rf "${WORK}" "${OUT}"
+          mkdir -p "${WORK}" "${OUT}"
+          if [[ "${SEED}" == "true" ]]; then
+            echo "Seeding from the latest published corpus release..."
+            if gh release download --repo "${GITHUB_REPOSITORY}" --pattern 'ethcallchaos.db' --dir "${WORK}" 2>/dev/null; then
+              echo "Seeded from latest release ($(du -h "${WORK}/ethcallchaos.db" | cut -f1))."
+            else
+              echo "No published corpus asset found — starting from a fresh corpus."
+            fi
+          else
+            echo "seed_from_release=false — starting from a fresh corpus."
+          fi
+          # Resolve the release tag now so build + publish agree.
+          tag="${{ inputs.release_tag }}"
+          [[ -z "${tag}" ]] && tag="corpus-$(date -u +%Y%m%d-%H%M)"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run generate
+        shell: bash
+        env:
+          Generate__Enabled: "true"
+          Generate__DurationSeconds: ${{ fromJSON(inputs.duration_minutes) * 60 }}
+          Generate__TargetGenerations: ${{ inputs.target_generations }}
+          Generate__BackupPath: ${{ github.workspace }}/corpus-out/ethcallchaos.db
+          ConnectionStrings__Sqlite: Data Source=${{ github.workspace }}/corpus-work/ethcallchaos.db
+          Rpc__NodeUrl: ${{ inputs.rpc_url }}
+          Rpc__MaxCallsPerSecond: ${{ inputs.max_calls_per_second }}
+          Rpc__MaxParallelCalls: ${{ inputs.max_parallel }}
+          Validation__MinMeanThresholdMs: ${{ inputs.min_mean_threshold_ms }}
+          # Headless: no external clients hit the dashboard, so bind loopback on an ephemeral port.
+          Kestrel__Endpoints__Http__Url: http://127.0.0.1:5099
+        # The GenerateController stops the host when the budget is reached, so the
+        # process exits on its own — no external timeout needed beyond the job's.
+        run: dotnet run --project src/EthCallChaos/EthCallChaos.csproj -c Release --no-build
+
+      - name: Verify corpus artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          db="${OUT}/ethcallchaos.db"
+          [[ -s "${db}" ]] || { echo "::error::generate produced no corpus at ${db}"; exit 1; }
+          echo "Corpus size: $(du -h "${db}" | cut -f1)"
+
+      - name: Upload corpus artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ethcallchaos-corpus
+          path: ${{ env.OUT }}/ethcallchaos.db
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish corpus release
+        if: inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.prep.outputs.tag }}
+        run: |
+          set -euo pipefail
+          notes="Evolved corpus. node=${{ inputs.rpc_url }} duration_min=${{ inputs.duration_minutes }} target_gens=${{ inputs.target_generations }} seeded=${{ inputs.seed_from_release }} min_mean_ms=${{ inputs.min_mean_threshold_ms }} commit=${GITHUB_SHA}"
+          # Create the release if the tag is new, otherwise replace the asset in place.
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${OUT}/ethcallchaos.db" --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" "${OUT}/ethcallchaos.db" --repo "${GITHUB_REPOSITORY}" --title "${TAG}" --notes "${notes}"
+          fi
+          echo "Published ${OUT}/ethcallchaos.db to release ${TAG}"
