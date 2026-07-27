@@ -69,4 +69,18 @@ public sealed class Population
             .Take(count)
             .ToList();
     }
+
+    /// <summary>
+    /// Return the top <paramref name="perCategory"/> individuals by fitness within each
+    /// <see cref="ScenarioCategory"/>. Keeping the fittest of every shape alive stops the population
+    /// collapsing onto the single globally-dominant shape, so under-represented categories keep
+    /// evolving toward their own worst case.
+    /// </summary>
+    public List<TestCase> GetElitesPerCategory(int perCategory)
+    {
+        return _individuals
+            .GroupBy(ScenarioCategory.Of)
+            .SelectMany(g => g.OrderByDescending(tc => tc.Fitness).Take(perCategory))
+            .ToList();
+    }
 }

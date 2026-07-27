@@ -322,6 +322,20 @@ public sealed class EvolutionWorker : BackgroundService
     {
         var writer = ValidationQueue.Channel.Writer;
 
+        // Per-category: enqueue the top-K fittest in each shape/behaviour category so every category
+        // accumulates validated timings. Global-fitness selection alone (below) only ever validates the
+        // dominant shape (deep multicalls), starving single-call and low-fan-out categories of any
+        // validated data — which is what the per-category export needs to cover the space.
+        int perCategory = _configuration.GetValue("Evolution:ValidationPerCategory", 2);
+        if (perCategory > 0)
+        {
+            foreach (var group in population.GroupBy(ScenarioCategory.Of))
+            {
+                foreach (var tc in group.OrderByDescending(t => t.Fitness).Take(perCategory))
+                    await writer.WriteAsync(tc, ct);
+            }
+        }
+
         // Top 1% of all-time fitness
         var topAllTime = _dbReader.GetTopFitness(Math.Max(1, population.Count / 100));
         foreach (var tc in topAllTime)
