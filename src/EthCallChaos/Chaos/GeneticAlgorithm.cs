@@ -9,6 +9,9 @@ public sealed record GeneticAlgorithmConfig
 {
     public int PopulationSize { get; init; } = 200;
     public int EliteCount { get; init; } = 10;
+    // Fittest kept per ScenarioCategory so every shape keeps evolving toward its own worst case
+    // (global-only elitism starves under-represented shapes). 0 disables per-category elitism.
+    public int ElitesPerCategory { get; init; } = 2;
     public int TournamentSize { get; init; } = 5;
     public double CrossoverRate { get; init; } = 0.7;
     public double MutationRate { get; init; } = 0.95;
@@ -67,8 +70,12 @@ public sealed class GeneticAlgorithm
         var population = new Population(currentPopulation);
         var newPopulation = new List<TestCase>();
 
-        // 1. Keep elites
-        var elites = population.GetElites(_config.EliteCount);
+        // 1. Keep elites — global fittest UNION the fittest per category, so the search keeps depth
+        // on the best overall while every shape retains survivors to keep evolving.
+        var elites = (_config.ElitesPerCategory > 0
+                ? population.GetElitesPerCategory(_config.ElitesPerCategory).Union(population.GetElites(_config.EliteCount))
+                : population.GetElites(_config.EliteCount))
+            .ToList();
         foreach (var elite in elites)
         {
             var eliteCopy = CloneTestCase(elite);

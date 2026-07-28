@@ -79,6 +79,7 @@ try
         {
             PopulationSize = builder.Configuration.GetValue("Evolution:PopulationSize", 200),
             EliteCount = builder.Configuration.GetValue("Evolution:EliteCount", 10),
+            ElitesPerCategory = builder.Configuration.GetValue("Evolution:ElitesPerCategory", 2),
             TournamentSize = builder.Configuration.GetValue("Evolution:TournamentSize", 5),
             CrossoverRate = builder.Configuration.GetValue("Evolution:CrossoverRate", 0.7),
             MutationRate = builder.Configuration.GetValue("Evolution:MutationRate", 0.95),
